@@ -1,4 +1,4 @@
-summary: Verify the Node Exporter snap starts and serves metrics
+summary: Verify the Node Exporter snap serves host filesystem metrics
 
 environment:
   SNAP_NAME: node-exporter
@@ -7,44 +7,29 @@ environment:
   INTERVAL: "5"
 
 prepare: |
+  # The store auto-connects these plugs; a locally installed snap does not.
   snap install "${CRAFT_ARTIFACT}" --dangerous
   snap connect "${SNAP_NAME}:mount-observe"
   snap connect "${SNAP_NAME}:system-observe"
+  # The running daemon keeps its old AppArmor profile until it is restarted.
   snap restart "${SNAP_NAME}"
 
 execute: |
-  COUNT=0
-
-  while [ "$COUNT" -lt "$MAX_RETRIES" ]; do
-    METRICS="$(curl -sf "${ENDPOINT}")" || METRICS=""
-    if printf '%s\n' "$METRICS" | grep -q "node_exporter_build_info"; then
-      echo "Node exporter is serving metrics!"
-      BLOCK_SIZE="$(stat -f -c %S /)"
-      BLOCKS="$(stat -f -c %b /)"
-      printf '%s\n' "$METRICS" | awk -v block_size="$BLOCK_SIZE" -v blocks="$BLOCKS" '
-        /^node_filesystem_size_bytes\{/ && /mountpoint="\/"/ {
-          found = 1
-          if ($NF != block_size * blocks) {
-            print "Root filesystem size does not match the host" > "/dev/stderr"
-            exit 1
-          }
-        }
-        END {
-          if (!found) {
-            print "Root filesystem size metric is missing" > "/dev/stderr"
-            exit 1
-          }
-        }
-      '
-      exit 0
-    fi
-    echo "[${COUNT}] Waiting for node exporter to start..."
-    COUNT=$((COUNT + 1))
-    sleep "$INTERVAL"
+  for attempt in $(seq 1 "${MAX_RETRIES}"); do
+    curl -sf "${ENDPOINT}" | grep -q node_exporter_build_info && break
+    echo "[${attempt}] Waiting for node exporter to start..."
+    sleep "${INTERVAL}"
   done
 
-  echo "Node exporter did not serve metrics in time."
-  exit 1
+  # The root mount must report the host disk, not the snap's sandbox tmpfs.
+  expected="$(( $(stat -f -c '%s' /) * $(stat -f -c '%b' /) ))"
+  curl -sf "${ENDPOINT}" | awk -v expected="$expected" '
+      /^node_filesystem_size_bytes\{/ && /mountpoint="\/"/ { found=1; if ($NF != expected) exit 1 }
+      END { if (!found) exit 1 }
+    ' || {
+      echo "Root filesystem size metric is missing or does not match the host (expected ${expected} bytes)"
+      exit 1
+    }
 
 restore: |
   snap remove "${SNAP_NAME}" --purge || true
